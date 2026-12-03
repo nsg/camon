@@ -23,6 +23,7 @@ use crate::analytics::{
     MotionSettingsStore, SettingsUpdate, TunerParams, TunerSnapshot, TunerStore, UpdateError,
 };
 use crate::buffer::{wall_clock_ns, HotBuffer, StreamHealth};
+use crate::byte_lru::ByteLru;
 use crate::locks::{LockExt, MutexExt};
 use crate::storage::event_index::MAX_FILMSTRIP_FRAMES;
 use crate::storage::{
@@ -57,6 +58,7 @@ pub struct AppState {
     snapshot_flights: SnapshotFlights,
     /// Shared process limit for scaling stored event frames down to the size a page shows.
     frame_scales: Arc<tokio::sync::Semaphore>,
+    scaled_frames: Arc<ByteLru<ScaledFrameKey>>,
 }
 
 impl AppState {
@@ -84,6 +86,7 @@ impl AppState {
             snapshot_decodes: Arc::new(tokio::sync::Semaphore::new(SNAPSHOT_DECODE_PERMITS)),
             snapshot_flights: Arc::new(Mutex::new(HashMap::new())),
             frame_scales: Arc::new(tokio::sync::Semaphore::new(FRAME_SCALE_PERMITS)),
+            scaled_frames: Arc::new(ByteLru::new(SCALED_FRAME_CACHE_BYTES)),
         }
     }
 
@@ -1288,6 +1291,19 @@ const FRAME_SCALE_PERMITS: usize = 2;
 /// reads: these are only ever looked at small.
 const SCALED_FRAME_QUALITY: u8 = 80;
 
+/// What is kept of frames already scaled. A page of event cards asks for the same few sizes of
+/// the same frames on every visit, and each scale is a full-resolution decode and encode.
+const SCALED_FRAME_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// A scaled frame is keyed by the stored frame's content, not by the event it belongs to, so
+/// an upgrade that replaces an event's frames can never be answered with the old ones.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ScaledFrameKey {
+    stored: [u8; 32],
+    w: Option<u32>,
+    h: Option<u32>,
+}
+
 /// The size a `width`×`height` frame is served at to cover the box `query` names, or `None`
 /// when that is the size it already has.
 fn scaled_size(width: u32, height: u32, query: &FrameSizeQuery) -> Option<(u32, u32)> {
@@ -1329,12 +1345,20 @@ fn scale_jpeg(jpeg: &[u8], query: &FrameSizeQuery) -> image::ImageResult<Option<
 /// A stored event frame at the size the page shows it. Frames are kept at the resolution they
 /// were captured at and scaled per request, because most are never looked at. One that cannot
 /// be scaled is served as stored: the picture matters more than its size.
-async fn sized_frame(state: &AppState, data: Vec<u8>, query: FrameSizeQuery) -> Vec<u8> {
+async fn sized_frame(state: &AppState, data: Vec<u8>, query: FrameSizeQuery) -> Bytes {
     if query.w.is_none() && query.h.is_none() {
-        return data;
+        return data.into();
+    }
+    let key = ScaledFrameKey {
+        stored: Sha256::digest(&data).into(),
+        w: query.w,
+        h: query.h,
+    };
+    if let Some(scaled) = state.scaled_frames.get(&key) {
+        return scaled;
     }
     let Ok(permit) = Arc::clone(&state.frame_scales).acquire_owned().await else {
-        return data;
+        return data.into();
     };
     let data = Arc::new(data);
     let stored = Arc::clone(&data);
@@ -1344,15 +1368,19 @@ async fn sized_frame(state: &AppState, data: Vec<u8>, query: FrameSizeQuery) -> 
     })
     .await;
     match scaled {
-        Ok(Ok(Some(scaled))) => return scaled,
+        Ok(Ok(Some(scaled))) => {
+            let scaled = Bytes::from(scaled);
+            state.scaled_frames.insert(key, scaled.clone());
+            return scaled;
+        }
         Ok(Ok(None)) => {}
         Ok(Err(error)) => tracing::warn!(%error, "could not scale an event frame"),
         Err(error) => tracing::warn!(%error, "event frame scaling failed"),
     }
-    Arc::unwrap_or_clone(data)
+    Arc::unwrap_or_clone(data).into()
 }
 
-fn jpeg_response(data: Vec<u8>) -> Response {
+fn jpeg_response(data: Bytes) -> Response {
     (
         [
             (header::CONTENT_TYPE, "image/jpeg"),
@@ -3234,6 +3262,39 @@ mod tests {
             broken,
             "a frame that cannot be scaled was not served as stored"
         );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_frame_is_not_answered_with_the_old_ones_scaled_copy() {
+        let ids = vec!["cam".to_string()];
+        let state = AppState::new(
+            HashMap::new(),
+            HashMap::new(),
+            MotionStore::new(&ids),
+            DetectionStore::new(&ids),
+            DetectionDebugStore::new(&ids),
+            None,
+            None,
+        );
+        let frame = |shade: u8| {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode(
+                    &vec![shade; 640 * 360 * 3],
+                    640,
+                    360,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .unwrap();
+            jpeg
+        };
+        let shade_of = |jpeg: &[u8]| image::load_from_memory(jpeg).unwrap().to_rgb8()[(0, 0)][0];
+
+        let dark = sized_frame(&state, frame(20), size(160, 90)).await;
+        let light = sized_frame(&state, frame(230), size(160, 90)).await;
+        assert!(shade_of(&dark) < 50);
+        assert!(shade_of(&light) > 200);
+        assert_eq!(sized_frame(&state, frame(20), size(160, 90)).await, dark);
     }
 
     #[test]
