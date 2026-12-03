@@ -384,8 +384,15 @@ async fn init_storage(
                 false
             }
         };
+        let backend = Arc::new(backend);
+        if scanned {
+            tokio::spawn({
+                let backend = Arc::clone(&backend);
+                async move { backend.warm_frame_cache().await }
+            });
+        }
         return Ok(Storage {
-            backend: Some(Arc::new(backend)),
+            backend: Some(backend),
             scanned,
         });
     }

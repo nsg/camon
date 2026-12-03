@@ -3500,3 +3500,86 @@ fn query_with_an_inverted_range_is_empty() {
         .query("cam", EventPage::unbounded(20 * SEC, 5 * SEC))
         .is_empty());
 }
+
+fn frame_path(first_pts: u64, frame: usize) -> String {
+    thumb_key("cam", &key_stem((first_pts, 1000)), frame)
+}
+
+#[tokio::test]
+async fn written_frames_are_served_from_memory_and_an_upgrade_replaces_them() {
+    let (url, stub) = spawn_stub("secret").await;
+    let backend = backend_for(&url, "secret", 0);
+    backend.write_event("cam", &movement_event(5_000, 25)).await;
+    let entry = backend.find_event("cam", url_key(5_000, 1000)).unwrap();
+    assert_eq!(
+        backend.read_filmstrip("cam", &entry, 1).await.unwrap(),
+        [3, 4]
+    );
+
+    let mut upgrade = upgrade_for(5_000);
+    upgrade.filmstrip_frames = Some(Arc::new(vec![vec![9, 9]]));
+    backend.upgrade_event("cam", &upgrade).await;
+    let entry = backend.find_event("cam", url_key(5_000, 1000)).unwrap();
+    assert_eq!(
+        backend.read_filmstrip("cam", &entry, 0).await.unwrap(),
+        [9, 9]
+    );
+    assert_eq!(stub.get_count(&frame_path(5_000, 0)), 0);
+    assert_eq!(stub.get_count(&frame_path(5_000, 1)), 0);
+}
+
+#[tokio::test]
+async fn a_deleted_frame_is_not_served_from_memory() {
+    let (url, _stub) = spawn_stub("secret").await;
+    let backend = scanned_backend_for(&url, "secret", 0).await;
+    backend.write_event("cam", &movement_event(SEC, 30)).await;
+    let entry = backend.find_event("cam", url_key(SEC, 1000)).unwrap();
+
+    backend
+        .prune(1, u64::MAX, u64::MAX, &AtomicBool::new(false))
+        .await;
+
+    assert!(backend.read_filmstrip("cam", &entry, 0).await.is_err());
+}
+
+#[tokio::test]
+async fn warming_fetches_the_newest_events_frames_once() {
+    let (url, stub) = spawn_stub("secret").await;
+    backend_for(&url, "secret", 0)
+        .write_event("cam", &movement_event(5_000, 25))
+        .await;
+    let backend = scanned_backend_for(&url, "secret", 0).await;
+
+    backend.warm_frame_cache().await;
+    assert_eq!(stub.get_count(&frame_path(5_000, 1)), 1);
+    let entry = backend.find_event("cam", url_key(5_000, 1000)).unwrap();
+    assert_eq!(
+        backend.read_filmstrip("cam", &entry, 1).await.unwrap(),
+        [3, 4]
+    );
+    assert_eq!(stub.get_count(&frame_path(5_000, 1)), 1);
+}
+
+#[tokio::test]
+async fn a_read_that_crosses_a_delete_does_not_bring_the_frame_back() {
+    let (url, stub) = spawn_stub("secret").await;
+    backend_for(&url, "secret", 0)
+        .write_event("cam", &movement_event(SEC, 30))
+        .await;
+    let backend = scanned_backend_for(&url, "secret", 0).await;
+    let entry = backend.find_event("cam", url_key(SEC, 1000)).unwrap();
+    let path = frame_path(SEC, 0);
+
+    stub.hold(&stub.hold_gets);
+    let (stale, ()) = tokio::join!(backend.read_filmstrip("cam", &entry, 0), async {
+        wait_until(|| stub.get_count(&path) == 1).await;
+        backend
+            .prune(1, u64::MAX, u64::MAX, &AtomicBool::new(false))
+            .await;
+        assert!(!stub.has(&path));
+        stub.release(&stub.hold_gets);
+    });
+
+    assert_eq!(stale.unwrap(), [1, 2]);
+    assert!(backend.read_filmstrip("cam", &entry, 0).await.is_err());
+}

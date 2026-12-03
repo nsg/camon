@@ -1,7 +1,7 @@
 //! Remote "stathost" warm-storage backend.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::buffer::warm::{EventUpgrade, FinishedEvent};
 use crate::buffer::{wall_clock_ns, GopSegment};
+use crate::byte_lru::ByteLru;
 use crate::config::StathostConfig;
 use crate::locks::{LockExt, MutexExt};
 use crate::retry::{RetrySchedule, Streak};
@@ -57,6 +58,24 @@ fn sidecar_key(camera_id: &str, stem: &str) -> String {
 fn thumb_key(camera_id: &str, stem: &str, frame: usize) -> String {
     format!("{camera_id}/{stem}_thumb_{frame}.jpg")
 }
+
+/// Whether `path` is one of [`thumb_key`]'s: the only objects [`Http`] keeps in memory.
+fn is_frame_key(path: &str) -> bool {
+    path.ends_with(".jpg")
+}
+
+/// What [`Http`] keeps of the filmstrip frames it has stored or fetched. Every card on the
+/// events page cycles through its event's frames, and a round trip to the host for each of
+/// them is what made that page slow to fill. Frames are kept at the resolution they were
+/// captured at, so one can weigh a megabyte or two on a 4K camera.
+const FRAME_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// How many of each camera's newest events [`StathostBackend::warm_frame_cache`] fetches:
+/// enough to cover the first page of event cards.
+const WARM_EVENTS_PER_CAMERA: usize = 12;
+
+/// Frame fetches [`StathostBackend::warm_frame_cache`] keeps in flight.
+const WARM_CONCURRENCY: usize = 4;
 
 /// Writes, deletes and the scan are awaited inline by the serial per-camera warm writer, so an
 /// unbounded request stalls that camera's recording and its shutdown. Both clients bound the
@@ -253,6 +272,8 @@ impl StathostBackend {
                 stream_client: build_client(Some(STREAM_READ_TIMEOUT))?,
                 base,
                 token: config.token.clone(),
+                frames: ByteLru::new(FRAME_CACHE_BYTES),
+                frame_mutations: AtomicU64::new(0),
             },
             budget: ByteBudget::new(config.max_stored_bytes),
             budget_enforcement: tokio::sync::Mutex::new(()),
@@ -274,6 +295,34 @@ impl StathostBackend {
 
     fn used(&self) -> u64 {
         self.events.used_bytes()
+    }
+
+    /// Fetch the filmstrip frames of each camera's newest events into memory, so the first
+    /// page of event cards after a restart is served without a round trip per frame. Events
+    /// written from here on are cached as they are uploaded.
+    pub async fn warm_frame_cache(&self) {
+        let mut paths = Vec::new();
+        for camera_id in self.events.camera_ids() {
+            let newest = self.events.query(
+                camera_id,
+                EventPage::new(0, u64::MAX, WARM_EVENTS_PER_CAMERA),
+            );
+            for entry in &newest {
+                let stem = key_stem(event_key(entry));
+                paths.extend((0..entry.filmstrip_frames).map(|i| thumb_key(camera_id, &stem, i)));
+            }
+        }
+        // Oldest first, so that if the cache overflows it is the newest frames it keeps.
+        futures_util::stream::iter(paths)
+            .for_each_concurrent(WARM_CONCURRENCY, |path| async move {
+                if self.stop.stopped() {
+                    return;
+                }
+                if let Err(error) = self.http.get_frame(&path).await {
+                    tracing::debug!(key = %path, %error, "could not warm a filmstrip frame");
+                }
+            })
+            .await;
     }
 
     /// The index as retention may see it: `None` until a scan has rebuilt it from the store.
@@ -1740,7 +1789,7 @@ impl WarmStorageBackend for StathostBackend {
         }
         let stem = key_stem(event_key(entry));
         self.http
-            .get(&thumb_key(camera_id, &stem, 0))
+            .get_frame(&thumb_key(camera_id, &stem, 0))
             .await
             .map_err(reqwest_io)
             .map_err(ThumbnailError::ReadFailed)
@@ -1754,7 +1803,7 @@ impl WarmStorageBackend for StathostBackend {
     ) -> std::io::Result<Vec<u8>> {
         let stem = key_stem(event_key(entry));
         self.http
-            .get(&thumb_key(camera_id, &stem, usize::from(index)))
+            .get_frame(&thumb_key(camera_id, &stem, usize::from(index)))
             .await
             .map_err(reqwest_io)
     }
@@ -1772,6 +1821,12 @@ struct Http {
     stream_client: reqwest::Client,
     base: String,
     token: String,
+    /// Filmstrip frames by object key, kept in step with the host by [`Self::put`] and
+    /// [`Self::delete`]: every frame this process writes or deletes goes through them.
+    frames: ByteLru<String>,
+    /// Counts frame writes and deletes, on both sides of each request, so that
+    /// [`Self::get_frame`] can tell whether one crossed its read.
+    frame_mutations: AtomicU64,
 }
 
 /// What the scan learned about one event's sidecar. The two failure variants
@@ -1804,6 +1859,16 @@ impl Http {
     /// `Bytes` rather than `Vec<u8>`: an upload that has to be retried needs a
     /// second body, and a whole event is tens of megabytes to hold twice.
     async fn put(&self, path: &str, body: Bytes) -> Result<(), reqwest::Error> {
+        self.frame_mutated(path);
+        let sent = self.put_object(path, body.clone()).await;
+        self.frame_mutated(path);
+        if sent.is_ok() && is_frame_key(path) {
+            self.frames.insert(path.to_string(), body);
+        }
+        sent
+    }
+
+    async fn put_object(&self, path: &str, body: Bytes) -> Result<(), reqwest::Error> {
         self.client
             .put(self.url(path))
             .bearer_auth(&self.token)
@@ -1816,6 +1881,23 @@ impl Http {
     }
 
     async fn delete(&self, path: &str) -> DeleteOutcome {
+        self.frame_mutated(path);
+        let outcome = self.delete_object(path).await;
+        self.frame_mutated(path);
+        outcome
+    }
+
+    /// While a write or delete of a frame is in flight the host may hold either version, so
+    /// what is cached is dropped on both sides of it, and no read it crossed is cached at all.
+    /// The count moves before the removal, which is what [`ByteLru::insert_if`] relies on.
+    fn frame_mutated(&self, path: &str) {
+        if is_frame_key(path) {
+            self.frame_mutations.fetch_add(1, Ordering::SeqCst);
+            self.frames.remove(&path.to_string());
+        }
+    }
+
+    async fn delete_object(&self, path: &str) -> DeleteOutcome {
         match self
             .client
             .delete(self.url(path))
@@ -1848,6 +1930,21 @@ impl Http {
             .await?
             .error_for_status()?;
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// A filmstrip frame, from memory when this process has stored or fetched it before.
+    async fn get_frame(&self, path: &str) -> Result<Vec<u8>, reqwest::Error> {
+        let key = path.to_string();
+        if let Some(frame) = self.frames.get(&key) {
+            return Ok(frame.to_vec());
+        }
+        let before = self.frame_mutations.load(Ordering::SeqCst);
+        let frame = self.get(path).await?;
+        self.frames
+            .insert_if(key, Bytes::copy_from_slice(&frame), || {
+                self.frame_mutations.load(Ordering::SeqCst) == before
+            });
+        Ok(frame)
     }
 
     /// Fetch an object, separating a confirmed absence (`Ok(None)`) from a
