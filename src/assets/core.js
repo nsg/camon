@@ -208,19 +208,32 @@ function router() {
     const hash = window.location.hash || '#/';
 
     // Accept newer event-type spellings and let the server validate the key.
-    const playbackMatch = hash.match(/^#\/camera\/(.+)\/events\/(\d+_\d+_[a-z0-9-]+)$/);
+    // `?from=` marks playback entered from the cross-camera detections, whose
+    // Previous/Next step across cameras instead of within this one.
+    const playbackMatch = hash.match(
+        /^#\/camera\/(.+)\/events\/(\d+_\d+_[a-z0-9-]+)(?:\?from=(strip|detections))?$/);
     if (playbackMatch) {
         const cameraId = decodeURIComponent(playbackMatch[1]);
         const key = playbackMatch[2];
+        const from = playbackMatch[3] || null;
         if (cameras.includes(cameraId)) {
-            const targetView = `playback:${cameraId}:${key}`;
+            const targetView = `playback:${cameraId}:${key}:${from || ''}`;
             if (currentView !== targetView) {
                 const isBack = currentView && currentView.startsWith('playback:');
-                withViewTransition(() => showPlaybackView(cameraId, key), isBack);
+                withViewTransition(() => showPlaybackView(cameraId, key, from), isBack);
                 currentView = targetView;
             }
             return;
         }
+    }
+
+    if (hash === '#/detections') {
+        if (currentView !== 'detections') {
+            const isBack = currentView !== null && currentView.startsWith('playback:');
+            withViewTransition(() => showDetectionsView(), isBack);
+            currentView = 'detections';
+        }
+        return;
     }
 
     const debugMatch = hash.match(/^#\/camera\/(.+)\/debug$/);
@@ -288,6 +301,8 @@ function hideAllViews() {
     eventsView.hidden = true;
     playbackView.hidden = true;
     debugView.hidden = true;
+    hideDetectionsView();
+    stopObjectEventPolling();
     if (typeof syncDetailCameraVisibility === 'function') syncDetailCameraVisibility();
 }
 
@@ -298,6 +313,7 @@ function showGridView() {
     hideAllViews();
     gridView.hidden = false;
     startGridObservation();
+    startDetectionStrip();
 }
 
 function stopGridObservation() {

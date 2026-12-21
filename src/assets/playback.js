@@ -1,6 +1,8 @@
 const playbackView = document.getElementById('playback-view');
 const playbackBackBtn = document.getElementById('playback-back-btn');
+const playbackBackLabel = document.getElementById('playback-back-label');
 const playbackEventInfo = document.getElementById('playback-event-info');
+const playbackNav = document.querySelector('.playback-nav');
 const playbackVideo = document.getElementById('playback-video');
 const playbackLoading = document.getElementById('playback-loading');
 const playbackScrubber = document.getElementById('playback-scrubber');
@@ -17,15 +19,30 @@ const nextEventText = document.getElementById('next-event-text');
 
 // The widest the prev/next buttons ever show their event's thumbnail, in CSS pixels.
 const NAV_THUMB_WIDTH = 64;
+// A neighbour lookup that failed is asked again after this, doubling to the cap.
+const NEIGHBOUR_RETRY_MS = 2000;
+const NEIGHBOUR_RETRY_MAX_MS = 30000;
 
 let playbackHls = null;
 let currentPlaybackKey = null;
+// Where playback was entered from: 'strip' or 'detections' step Previous/Next
+// through every camera's detections; null keeps to this camera's events.
+let playbackFrom = null;
+// The playing run and its neighbours in the cross-camera list, when stepping it.
+let playbackNeighbours = null;
+// Numbers the neighbour lookups: leaving an event bumps it, dropping answers
+// that arrive for an event no longer playing.
+let playbackLookup = 0;
 let playbackAnimationId = null;
 let isScrubbing = false;
 
 function wirePlaybackView() {
     playbackBackBtn.addEventListener('click', () => {
-        if (currentDetailCameraId) {
+        if (playbackFrom === 'strip') {
+            window.location.hash = '/';
+        } else if (playbackFrom === 'detections') {
+            window.location.hash = '/detections';
+        } else if (currentDetailCameraId) {
             window.location.hash = `/camera/${encodeURIComponent(currentDetailCameraId)}/events`;
         }
     });
@@ -55,42 +72,84 @@ function wirePlaybackView() {
 
     prevEventBtn.addEventListener('click', () => {
         const nav = getAdjacentEvents(currentPlaybackKey);
-        if (nav.prev) {
-            window.location.hash = `/camera/${encodeURIComponent(currentDetailCameraId)}/events/${nav.prev.key}`;
-        }
+        if (nav.prev) window.location.hash = playbackHash(nav.prev);
     });
 
     nextEventBtn.addEventListener('click', () => {
         const nav = getAdjacentEvents(currentPlaybackKey);
-        if (nav.next) {
-            window.location.hash = `/camera/${encodeURIComponent(currentDetailCameraId)}/events/${nav.next.key}`;
-        }
+        if (nav.next) window.location.hash = playbackHash(nav.next);
     });
 }
 
-function showPlaybackView(cameraId, key) {
+// Stepping keeps the context playback was entered from, so a reload or Back
+// lands in the same list.
+function playbackHash(ev) {
+    const hash = `/camera/${encodeURIComponent(ev.camera)}/events/${ev.key}`;
+    return playbackFrom ? `${hash}?from=${playbackFrom}` : hash;
+}
+
+function showPlaybackView(cameraId, key, from = null) {
     cleanupDebugView();
 
     currentDetailCameraId = cameraId;
-    fetchWarmEvents(cameraId, { depth: 'full' }).then(() => {
-        updatePlaybackNav();
-    });
+    playbackFrom = from;
+    playbackNav.classList.toggle('cross-camera', Boolean(from));
+    playbackBackLabel.textContent = { strip: 'Cameras', detections: 'Detections' }[from] || 'Events';
+    const lookup = ++playbackLookup;
+    if (playbackFrom) {
+        // What the loaded list already knows shows at once; the server's answer
+        // replaces it.
+        playbackNeighbours = adjacentObjectEvents(cameraId, key);
+        settlePlaybackNeighbours(cameraId, key, lookup, NEIGHBOUR_RETRY_MS);
+    } else {
+        playbackNeighbours = null;
+        fetchWarmEvents(cameraId, { depth: 'full' }).then(() => {
+            updatePlaybackNav();
+        });
+    }
 
     hideAllViews();
     playbackView.hidden = false;
     currentPlaybackKey = key;
 
-    const ev = warmEvents.find(e => e.key === key);
-    if (ev) {
-        const evDate = new Date(ev.start_ms);
-        const timeStr = evDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        playbackEventInfo.textContent = `${eventTypeLabel(ev)}${chainPartLabel(ev)} \u00b7 ${timeStr}`;
-    } else {
-        playbackEventInfo.textContent = 'Event';
-    }
-
     loadPlaybackVideo(cameraId, key);
     updatePlaybackNav();
+}
+
+function updatePlaybackInfo() {
+    const timeOf = ev => new Date(ev.start_ms)
+        .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    if (playbackFrom) {
+        // Stepping across cameras, so the camera is part of what is playing.
+        const ev = playbackNeighbours && playbackNeighbours.current;
+        playbackEventInfo.textContent = ev
+            ? `${ev.camera} \u00b7 ${objectEventLabel(ev)} \u00b7 ${timeOf(ev)}`
+            : currentDetailCameraId;
+        return;
+    }
+    const ev = warmEvents.find(e => e.key === currentPlaybackKey);
+    playbackEventInfo.textContent = ev
+        ? `${eventTypeLabel(ev)}${chainPartLabel(ev)} \u00b7 ${timeOf(ev)}`
+        : 'Event';
+}
+
+// Until the server answers, Previous/Next keep what the loaded list knew; a
+// failure is retried rather than leaving a side missing for the whole visit.
+async function settlePlaybackNeighbours(cameraId, key, lookup, retryMs) {
+    try {
+        const neighbours = await lookupObjectEventNeighbours(cameraId, key);
+        if (lookup !== playbackLookup) return;
+        playbackNeighbours = neighbours;
+        updatePlaybackNav();
+    } catch (err) {
+        if (lookup !== playbackLookup) return;
+        console.error('Failed to fetch neighbouring detections:', err);
+        setTimeout(() => {
+            if (lookup === playbackLookup) {
+                settlePlaybackNeighbours(cameraId, key, lookup, Math.min(retryMs * 2, NEIGHBOUR_RETRY_MAX_MS));
+            }
+        }, retryMs);
+    }
 }
 
 function cleanupPlaybackView() {
@@ -101,6 +160,9 @@ function cleanupPlaybackView() {
     if (playbackHls) { playbackHls.destroy(); playbackHls = null; }
     playbackVideo.src = '';
     currentPlaybackKey = null;
+    playbackFrom = null;
+    playbackNeighbours = null;
+    playbackLookup++;
     isScrubbing = false;
     playbackScrubber.value = 0;
     playbackProgressFill.style.width = '0%';
@@ -159,33 +221,45 @@ function startPlaybackUpdate() {
     update();
 }
 
+// Newer and older neighbours of the playing event, each with its camera.
 function getAdjacentEvents(key) {
+    if (playbackFrom) {
+        return {
+            prev: playbackNeighbours ? playbackNeighbours.prev : null,
+            next: playbackNeighbours ? playbackNeighbours.next : null,
+        };
+    }
+    const camera = currentDetailCameraId;
     const sorted = [...warmEvents].sort((a, b) => b.start_ms - a.start_ms);
     const idx = sorted.findIndex(e => e.key === key);
     return {
-        prev: idx > 0 ? sorted[idx - 1] : null,
-        next: idx >= 0 && idx < sorted.length - 1 ? sorted[idx + 1] : null,
+        prev: idx > 0 ? { ...sorted[idx - 1], camera } : null,
+        next: idx >= 0 && idx < sorted.length - 1 ? { ...sorted[idx + 1], camera } : null,
     };
 }
 
 function updatePlaybackNav() {
+    updatePlaybackInfo();
     const nav = getAdjacentEvents(currentPlaybackKey);
-
-    if (nav.prev) {
-        prevEventBtn.hidden = false;
-        const prevDate = new Date(nav.prev.start_ms);
-        prevEventText.textContent = prevDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        prevEventThumb.src = authUrl(`api/cameras/${encodeURIComponent(currentDetailCameraId)}/events/${nav.prev.key}/thumbnail?${frameSizeQuery(NAV_THUMB_WIDTH)}`);
-    } else {
-        prevEventBtn.hidden = true;
-    }
-
-    if (nav.next) {
-        nextEventBtn.hidden = false;
-        const nextDate = new Date(nav.next.start_ms);
-        nextEventText.textContent = nextDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        nextEventThumb.src = authUrl(`api/cameras/${encodeURIComponent(currentDetailCameraId)}/events/${nav.next.key}/thumbnail?${frameSizeQuery(NAV_THUMB_WIDTH)}`);
-    } else {
-        nextEventBtn.hidden = true;
-    }
+    const show = (btn, text, thumb, ev) => {
+        btn.hidden = !ev;
+        if (!ev) return;
+        const time = new Date(ev.start_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        if (playbackFrom) {
+            // Across cameras the time alone does not say where the step goes. A
+            // long camera name gives way before the time does.
+            const camera = document.createElement('span');
+            camera.className = 'nav-camera';
+            camera.textContent = ev.camera;
+            const at = document.createElement('span');
+            at.className = 'nav-time';
+            at.textContent = time;
+            text.replaceChildren(camera, at);
+        } else {
+            text.textContent = time;
+        }
+        thumb.src = authUrl(`api/cameras/${encodeURIComponent(ev.camera)}/events/${ev.key}/thumbnail?${frameSizeQuery(NAV_THUMB_WIDTH)}`);
+    };
+    show(prevEventBtn, prevEventText, prevEventThumb, nav.prev);
+    show(nextEventBtn, nextEventText, nextEventThumb, nav.next);
 }

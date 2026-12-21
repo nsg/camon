@@ -14,4 +14,5 @@ document.addEventListener('DOMContentLoaded', async () => {
     wireEventsView();
     wirePlaybackView();
     wireDebugView();
+    wireDetections();
 });

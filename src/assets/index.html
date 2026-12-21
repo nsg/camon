@@ -23,6 +23,12 @@
     <main>
         <!-- Grid View -->
         <div id="grid-view">
+            <!-- Newest object detections across every camera; renders only
+                 while there are some. -->
+            <section id="detection-strip" class="detection-strip" hidden>
+                <div class="history-title">Detections</div>
+                <div id="detection-strip-row" class="det-strip-row"></div>
+            </section>
             <div id="camera-grid"></div>
             <div id="no-cameras" class="placeholder" hidden>
                 <p>No cameras configured</p>
@@ -247,6 +253,21 @@
             <div id="event-list"></div>
         </div>
 
+        <!-- View 5: Detections across every camera, opened from the strip's More -->
+        <div id="detections-view" hidden>
+            <div class="detail-header">
+                <button id="detections-back-btn" class="back-btn">
+                    <svg viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>
+                    </svg>
+                    Cameras
+                </button>
+                <span class="detail-camera-name">Detections</span>
+            </div>
+            <div id="detections-list"></div>
+            <div id="detections-sentinel"></div>
+        </div>
+
         <!-- View 4: Detection Debug -->
         <div id="debug-view" hidden>
             <div class="detail-header">
@@ -271,7 +292,7 @@
                     <svg viewBox="0 0 24 24" fill="currentColor">
                         <path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>
                     </svg>
-                    Events
+                    <span id="playback-back-label">Events</span>
                 </button>
                 <span id="playback-event-info" class="detail-camera-name"></span>
             </div>
@@ -341,6 +362,7 @@
     <script src="assets/events.js"></script>
     <script src="assets/playback.js"></script>
     <script src="assets/debug.js"></script>
+    <script src="assets/detections.js"></script>
     <script src="assets/app.js"></script>
 </body>
 </html>

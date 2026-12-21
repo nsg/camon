@@ -116,6 +116,153 @@ main {
 
 #no-cameras[hidden] { display: none; }
 
+/* === Detection strip (grid view) and Detections view === */
+.detection-strip { margin-bottom: 1rem; }
+.detection-strip[hidden] { display: none; }
+.detection-strip .history-title { margin-bottom: 0.5rem; }
+
+/* Frames share what is left beside the More tile; detections.js picks how many
+   fit at STRIP_FRAME_MIN_WIDTH, STRIP_MORE_WIDTH and STRIP_GAP. */
+.det-strip-row {
+    display: flex;
+    gap: 8px;
+}
+
+.det-strip-row .det-frame { flex: 1 1 0; min-width: 0; }
+
+.det-frame {
+    position: relative;
+    display: block;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    border-radius: 10px;
+    background: #000;
+    color: #fff;
+    text-decoration: none;
+    outline: 1px solid transparent;
+    outline-offset: 2px;
+    transition: outline-color 0.15s, filter 0.15s;
+}
+
+.det-frame:hover {
+    filter: brightness(1.06);
+    outline-color: rgba(216, 189, 138, 0.45);
+}
+
+.det-frame:focus-visible { outline: 2px solid var(--color-tan); }
+
+.det-frame-image {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.det-frame-image[hidden] { display: none; }
+
+.det-frame::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 50%;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.78), transparent);
+    pointer-events: none;
+}
+
+.det-frame .event-card-badge {
+    top: 6px;
+    left: 6px;
+    max-width: calc(100% - 12px);
+    padding: 3px 7px;
+    font-size: 0.6875rem;
+}
+
+.det-frame .event-card-badge svg { width: 11px; height: 11px; }
+
+.det-frame-meta {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 6px;
+    z-index: 1;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 0.6875rem;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.det-frame-camera {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: rgba(255, 255, 255, 0.8);
+}
+
+.det-frame-time {
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Where the strip crosses midnight. */
+.det-strip-day {
+    flex: none;
+    display: flex;
+    align-items: center;
+    padding: 0 2px;
+    border-left: 1px solid #3a3a3a;
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    font-size: 0.625rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #777;
+}
+
+.det-strip-more {
+    flex: 0 0 76px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    border: 1px solid rgba(216, 189, 138, 0.3);
+    border-radius: 10px;
+    background: rgba(216, 189, 138, 0.07);
+    color: var(--color-tan);
+    font-size: 0.875rem;
+    font-weight: 700;
+    text-decoration: none;
+    transition: background 0.15s;
+}
+
+.det-strip-more:hover { background: rgba(216, 189, 138, 0.14); }
+.det-strip-more:focus-visible { outline: 2px solid var(--color-tan); outline-offset: 2px; }
+.det-strip-more svg { width: 22px; height: 22px; fill: currentColor; }
+
+#detections-view[hidden] { display: none; }
+
+#detections-list {
+    width: 100%;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0.5rem 1rem;
+}
+
+.det-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px;
+    margin-bottom: 0.875rem;
+}
+
+#detections-sentinel { height: 1px; }
+
 /* === Shared === */
 .detail-header {
     display: flex;
@@ -132,6 +279,13 @@ main {
     color: #fff;
     text-align: center;
     padding-right: 3rem;
+}
+
+/* Playback across cameras names the camera here; a long unbroken id wraps
+   rather than pushing the header past a phone's screen. */
+#playback-event-info {
+    min-width: 0;
+    overflow-wrap: anywhere;
 }
 
 .back-btn {
@@ -1279,6 +1433,41 @@ main {
     height: 16px;
 }
 
+/* Stepping across cameras the labels carry a camera name, which may be long.
+   Each button takes half the row, so with both shown the spacer takes nothing;
+   a lone button still keeps to its side. The name sits above the time and
+   truncates, so the row never runs past a phone's screen and the time stays. */
+.playback-nav.cross-camera .event-nav-btn {
+    flex: 0 1 50%;
+    max-width: 25rem;
+}
+
+.playback-nav.cross-camera .event-nav-btn,
+.playback-nav.cross-camera .nav-label { min-width: 0; }
+
+.playback-nav.cross-camera .nav-label svg { flex-shrink: 0; }
+
+.playback-nav.cross-camera #prev-event-text,
+.playback-nav.cross-camera #next-event-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.playback-nav.cross-camera #next-event-text { align-items: flex-end; }
+
+.nav-camera {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.nav-time {
+    flex: none;
+    white-space: nowrap;
+}
+
 .nav-spacer {
     flex: 1;
 }
@@ -1318,6 +1507,7 @@ footer {
 
     .event-filters { padding: 0.5rem 0.5rem 0.75rem; }
     #event-list .event-day-group { padding: 0 0.5rem; }
+    #detections-list { padding: 0.5rem; }
 
     .playback-controls { padding: 0.5rem; gap: 0.5rem; }
     .playback-nav { padding: 0.5rem; gap: 0.5rem; }
