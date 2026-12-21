@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use crate::buffer::wall_clock_ns;
 use crate::storage::event_index::{
     deduplicate_detections, evict_tiers, filmstrip_frame_count, sweep_expired, DetectionDetail,
-    EmergencyOutcome, EventIndex, EventPage, EventRef, EventType, EvictionPolicy, Removal,
-    WarmEventEntry, MAX_FILMSTRIP_FRAMES,
+    EmergencyOutcome, EventIndex, EventPage, EventRef, EventType, EvictionPolicy, ObjectRun,
+    Removal, RunPage, WarmEventEntry, MAX_FILMSTRIP_FRAMES,
 };
 
 /// Local disk's event identity:
@@ -358,6 +358,10 @@ impl WarmEventIndex {
 
     pub fn newest_event_end_ns(&self, camera_id: &str) -> Option<u64> {
         self.events.newest_event_end_ns(camera_id)
+    }
+
+    pub fn object_runs(&self, camera_id: &str, page: RunPage, limit: usize) -> Vec<ObjectRun> {
+        self.events.object_runs(camera_id, page, limit)
     }
 
     pub fn find_event(&self, camera_id: &str, event: EventRef) -> Option<WarmEventEntry> {

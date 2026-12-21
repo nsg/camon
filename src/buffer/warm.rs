@@ -1034,6 +1034,15 @@ mod tests {
             unimplemented!("read path unused in writer tests")
         }
 
+        fn object_runs(
+            &self,
+            _camera_id: &str,
+            _page: crate::storage::RunPage,
+            _limit: usize,
+        ) -> Vec<crate::storage::ObjectRun> {
+            unimplemented!("read path unused in writer tests")
+        }
+
         fn find_event(
             &self,
             _camera_id: &str,

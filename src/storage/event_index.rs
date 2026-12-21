@@ -281,23 +281,142 @@ pub enum EventCursor {
     /// Everything ordered below this event — a position even inside a run of
     /// equal starts: the key of a page's oldest event resumes beneath it.
     Event(EventRef),
+    /// This event and everything ordered below it: where a walk across cameras resumes in a
+    /// camera that sorts below the one the previous page ended on, since an event with the
+    /// very same key there has not been served yet.
+    Through(EventRef),
 }
 
 impl EventCursor {
     /// Whether an entry with this key is below the cursor. Monotone in
     /// [`page_key`]'s order, so a sorted list binary-searches on it.
     fn admits(self, key: (u64, u32, &'static str)) -> bool {
+        let bound = |event: EventRef| {
+            (
+                event.start_pts_ns,
+                event.duration_ms,
+                event.event_type.as_str(),
+            )
+        };
         match self {
             EventCursor::Start(start_pts_ns) => key.0 < start_pts_ns,
-            EventCursor::Event(event) => {
-                key < (
-                    event.start_pts_ns,
-                    event.duration_ms,
-                    event.event_type.as_str(),
-                )
-            }
+            EventCursor::Event(event) => key < bound(event),
+            EventCursor::Through(event) => key <= bound(event),
         }
     }
+}
+
+/// How far, in whole milliseconds, a chunk may start from where the one before it ended and
+/// still carry on its run. The UI stitches a camera's runs by this very rule — starts truncated
+/// to milliseconds, strictly under the tolerance — so both sides agree at every boundary.
+const CHAIN_GAP_TOLERANCE_MS: u64 = 2_000;
+
+/// Whether `next` is the chunk that carries on `prev`'s run: it says it continues something,
+/// and starts where `prev` ended.
+fn chains_onto(prev: &WarmEventEntry, next: &WarmEventEntry) -> bool {
+    let start_ms = |e: &WarmEventEntry| e.start_pts_ns / NANOS_PER_MS;
+    let prev_end_ms = start_ms(prev).saturating_add(prev.duration_ms as u64);
+    next.continues && start_ms(next).abs_diff(prev_end_ms) < CHAIN_GAP_TOLERANCE_MS
+}
+
+/// One run of chunks in which something was detected, as a viewer sees it: one entry, however
+/// many chunks the duration cap cut the run into.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectRun {
+    /// The run's first object chunk — where the detection first shows, and so what opens.
+    pub event: WarmEventEntry,
+    /// Every class detected anywhere in the run, in the order the chunks first saw them.
+    pub object_classes: Vec<String>,
+    /// Whether any chunk of the run was salvaged after an interruption.
+    pub recovered: bool,
+}
+
+/// Which side of a cursor a page of object runs reads, by where each run's first object chunk
+/// sits.
+#[derive(Debug, Clone, Copy)]
+pub enum RunPage {
+    /// The newest runs the cursor admits — every run without one — newest first.
+    Older(Option<EventCursor>),
+    /// The oldest runs the cursor does not admit, oldest first: the newer side of a position.
+    Newer(EventCursor),
+}
+
+fn run_head(entries: &[WarmEventEntry], mut i: usize) -> usize {
+    while i > 0 && chains_onto(&entries[i - 1], &entries[i]) {
+        i -= 1;
+    }
+    i
+}
+
+fn run_tail(entries: &[WarmEventEntry], mut i: usize) -> usize {
+    while i + 1 < entries.len() && chains_onto(&entries[i], &entries[i + 1]) {
+        i += 1;
+    }
+    i
+}
+
+/// The run `members` as listed, if anything in it was detected: its first object chunk, with
+/// the classes and recovery of the whole run.
+fn object_run(members: &[WarmEventEntry], first: usize) -> ObjectRun {
+    let mut object_classes: Vec<String> = Vec::new();
+    for class in members.iter().flat_map(|e| &e.object_classes) {
+        if !object_classes.contains(class) {
+            object_classes.push(class.clone());
+        }
+    }
+    ObjectRun {
+        event: members[first].clone(),
+        object_classes,
+        recovered: members.iter().any(|e| e.recovered),
+    }
+}
+
+/// Up to `limit` object runs on one side of `split` in a sorted list: those whose first object
+/// chunk sits below it, newest first (`older`), or at or above it, oldest first. A run is listed
+/// once, however many of its chunks saw something, and read whole, past `split` too. The walk
+/// steps from run to run — the run beside one is bounded by that one's head or tail — so it
+/// costs one pass over the chunks it crosses.
+fn object_runs_in(
+    entries: &[WarmEventEntry],
+    split: usize,
+    older: bool,
+    limit: usize,
+) -> Vec<ObjectRun> {
+    let mut runs = Vec::new();
+    let start = if older {
+        split.checked_sub(1)
+    } else {
+        Some(split)
+    };
+    let Some(start) = start.filter(|&i| i < entries.len()) else {
+        return runs;
+    };
+    let (mut head, mut tail) = (run_head(entries, start), run_tail(entries, start));
+    while runs.len() < limit {
+        let members = &entries[head..=tail];
+        if let Some(first) = members
+            .iter()
+            .position(|e| e.event_type == EventType::Object)
+        {
+            if (head + first < split) == older {
+                runs.push(object_run(members, first));
+            }
+        }
+        if older {
+            if head == 0 {
+                break;
+            }
+            tail = head - 1;
+            head = run_head(entries, tail);
+        } else {
+            if tail + 1 == entries.len() {
+                break;
+            }
+            head = tail + 1;
+            tail = run_tail(entries, head);
+        }
+    }
+    runs
 }
 
 /// What one listing request may read: window, resume point, and a hard ceiling on how much of
@@ -581,6 +700,25 @@ impl<K: EventIdentity> EventIndex<K> {
             end = end.min(entries.partition_point(|e| cursor.admits(page_key(e))));
         }
         page_of(entries[..end].iter().rev(), page.from_ns, page.limit)
+    }
+
+    /// One page of this camera's object runs (see [`RunPage`] and [`object_runs_in`]).
+    pub(crate) fn object_runs(
+        &self,
+        camera_id: &str,
+        page: RunPage,
+        limit: usize,
+    ) -> Vec<ObjectRun> {
+        let Some(lock) = self.cameras.get(camera_id) else {
+            return Vec::new();
+        };
+        let entries = lock.read_recover();
+        let split = |cursor: EventCursor| entries.partition_point(|e| cursor.admits(page_key(e)));
+        match page {
+            RunPage::Older(None) => object_runs_in(&entries, entries.len(), true, limit),
+            RunPage::Older(Some(cursor)) => object_runs_in(&entries, split(cursor), true, limit),
+            RunPage::Newer(cursor) => object_runs_in(&entries, split(cursor), false, limit),
+        }
     }
 
     /// The entry with this key, for the API read path. Keyed in full: a search
@@ -1424,5 +1562,96 @@ mod tests {
         assert_eq!(entries[0].event_type, EventType::Movement);
         assert_eq!(entries[0].file_size, 300);
         assert_eq!(index.used_bytes(), 300);
+    }
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// A chunk of 10 s starting at `at` seconds; `continues` marks a follow-on chunk.
+    fn chunk(at: u64, event_type: EventType, continues: bool, classes: &[&str]) -> WarmEventEntry {
+        WarmEventEntry {
+            continues,
+            object_classes: classes.iter().map(|c| c.to_string()).collect(),
+            ..entry(at * SEC, event_type, 10_000)
+        }
+    }
+
+    fn run_starts(runs: &[ObjectRun]) -> Vec<u64> {
+        runs.iter().map(|r| r.event.start_pts_ns / SEC).collect()
+    }
+
+    #[test]
+    fn a_run_detected_in_several_chunks_is_listed_once_with_every_class() {
+        let entries = [
+            chunk(0, EventType::Movement, false, &[]),
+            chunk(10, EventType::Object, true, &["person"]),
+            chunk(20, EventType::Movement, true, &[]),
+            chunk(30, EventType::Object, true, &["car", "person"]),
+        ];
+        let runs = object_runs_in(&entries, entries.len(), true, 10);
+        assert_eq!(run_starts(&runs), vec![10]);
+        assert_eq!(runs[0].object_classes, vec!["person", "car"]);
+    }
+
+    #[test]
+    fn runs_that_do_not_chain_are_listed_apart_newest_first() {
+        let entries = [
+            chunk(0, EventType::Object, false, &["cat"]),
+            // Says it continues, but starts long after the last chunk ended.
+            chunk(100, EventType::Object, true, &["person"]),
+            chunk(110, EventType::Object, false, &["car"]),
+        ];
+        let runs = object_runs_in(&entries, entries.len(), true, 10);
+        assert_eq!(run_starts(&runs), vec![110, 100, 0]);
+        assert_eq!(
+            run_starts(&object_runs_in(&entries, entries.len(), true, 2)),
+            vec![110, 100]
+        );
+    }
+
+    #[test]
+    fn a_run_below_the_cursor_reads_its_chunks_above_it() {
+        let entries = [
+            chunk(0, EventType::Object, false, &["person"]),
+            chunk(10, EventType::Object, true, &["dog"]),
+            chunk(20, EventType::Object, false, &["car"]),
+        ];
+        let runs = object_runs_in(&entries, 1, true, 10);
+        assert_eq!(run_starts(&runs), vec![0]);
+        assert_eq!(runs[0].object_classes, vec!["person", "dog"]);
+    }
+
+    #[test]
+    fn the_newer_side_lists_runs_oldest_first_past_a_run_split_by_the_cursor() {
+        let entries = [
+            chunk(0, EventType::Object, false, &["person"]),
+            chunk(10, EventType::Object, true, &[]),
+            chunk(100, EventType::Object, false, &["car"]),
+            chunk(110, EventType::Movement, false, &[]),
+            chunk(120, EventType::Object, true, &["cat"]),
+        ];
+        // The cursor sits inside the first run, which belongs to the older side.
+        let runs = object_runs_in(&entries, 1, false, 10);
+        assert_eq!(run_starts(&runs), vec![100, 120]);
+    }
+
+    #[test]
+    fn chunks_chain_by_the_uis_truncated_milliseconds() {
+        let after_gap = |start_pts_ns: u64| {
+            let prev = WarmEventEntry {
+                start_pts_ns: 999_999,
+                ..chunk(0, EventType::Movement, false, &[])
+            };
+            let next = WarmEventEntry {
+                start_pts_ns,
+                ..chunk(0, EventType::Movement, true, &[])
+            };
+            chains_onto(&prev, &next)
+        };
+        assert!(
+            after_gap(11_999_999_999),
+            "1999 ms apart in whole milliseconds"
+        );
+        // Under 2 s in nanoseconds, but 2000 ms apart as the UI counts.
+        assert!(!after_gap(12_000_000_000));
     }
 }

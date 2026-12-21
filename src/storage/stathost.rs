@@ -24,7 +24,7 @@ use crate::storage::contract::{
 };
 use crate::storage::event_index::{
     evict_tiers, filmstrip_frame_count, sweep_expired, EmergencyOutcome, EventIdentity, EventIndex,
-    EventPage, EvictionPolicy, Removal,
+    EventPage, EvictionPolicy, ObjectRun, Removal, RunPage,
 };
 use crate::storage::warm_index::{
     parse_event_filename, parse_sidecar_json, sidecar_json, SidecarData,
@@ -1682,6 +1682,10 @@ impl WarmStorageBackend for StathostBackend {
 
     fn query(&self, camera_id: &str, page: EventPage) -> Vec<WarmEventEntry> {
         self.events.query(camera_id, page)
+    }
+
+    fn object_runs(&self, camera_id: &str, page: RunPage, limit: usize) -> Vec<ObjectRun> {
+        self.events.object_runs(camera_id, page, limit)
     }
 
     fn newest_event_end_ns(&self, camera_id: &str) -> Option<u64> {

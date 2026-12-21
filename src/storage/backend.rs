@@ -13,7 +13,7 @@ use tokio_util::io::ReaderStream;
 use crate::buffer::warm::{EventUpgrade, FinishedEvent};
 use crate::locks::SingleFlight;
 use crate::storage::event_index::{
-    filmstrip_frame_count, EmergencyOutcome, EventPage, MAX_FILMSTRIP_FRAMES,
+    filmstrip_frame_count, EmergencyOutcome, EventPage, ObjectRun, RunPage, MAX_FILMSTRIP_FRAMES,
 };
 use crate::storage::warm_index::{free_space_bytes, should_emergency_prune, sidecar_json};
 use crate::storage::{EventRef, EventType, StorageAnchor, WarmEventEntry, WarmEventIndex};
@@ -210,6 +210,9 @@ pub trait WarmStorageBackend: Send + Sync {
     /// One page of the events overlapping the request's window, oldest first
     /// and never more than the page's limit (see [`EventPage`]).
     fn query(&self, camera_id: &str, page: EventPage) -> Vec<WarmEventEntry>;
+
+    /// One page of this camera's object runs, on the side of a position [`RunPage`] names.
+    fn object_runs(&self, camera_id: &str, page: RunPage, limit: usize) -> Vec<ObjectRun>;
 
     /// The one indexed event this key names, if it is still there.
     fn find_event(&self, camera_id: &str, event: EventRef) -> Option<WarmEventEntry>;
@@ -434,6 +437,10 @@ impl WarmStorageBackend for LocalDiskBackend {
 
     fn query(&self, camera_id: &str, page: EventPage) -> Vec<WarmEventEntry> {
         self.index.query(camera_id, page)
+    }
+
+    fn object_runs(&self, camera_id: &str, page: RunPage, limit: usize) -> Vec<ObjectRun> {
+        self.index.object_runs(camera_id, page, limit)
     }
 
     /// Resolved by the whole key: here the event type is a directory and the

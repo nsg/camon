@@ -28,7 +28,8 @@ use crate::locks::{LockExt, MutexExt};
 use crate::storage::event_index::MAX_FILMSTRIP_FRAMES;
 use crate::storage::{
     DetectionDebugStore, DetectionStore, EventCursor, EventPage, EventRef, MapKind, MotionStore,
-    RangeRequest, ServedRange, ThumbnailError, VideoStream, WarmEventEntry, WarmStorageBackend,
+    ObjectRun, RangeRequest, RunPage, ServedRange, ThumbnailError, VideoStream, WarmEventEntry,
+    WarmStorageBackend,
 };
 
 use super::auth::{require_token, ApiAuth};
@@ -186,6 +187,7 @@ pub async fn serve(
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/api/cameras", get(cameras_handler))
+        .route("/api/object-events", get(object_events_handler))
         .route("/api/cameras/{id}/motion", get(motion_handler))
         .route(
             "/api/cameras/{id}/motion/{seq}/mask",
@@ -1062,9 +1064,14 @@ async fn warm_events_handler(
     }
     let events = backend.query(&id, page);
 
-    let response: Vec<WarmEventResponse> = events
-        .iter()
-        .map(|e| WarmEventResponse {
+    let response: Vec<WarmEventResponse> = events.iter().map(WarmEventResponse::from).collect();
+
+    axum::Json(response).into_response()
+}
+
+impl From<&WarmEventEntry> for WarmEventResponse {
+    fn from(e: &WarmEventEntry) -> Self {
+        Self {
             start_pts_ns: e.start_pts_ns.to_string(),
             duration_ms: e.duration_ms,
             // Same `as_str` spelling event keys are built from, so a listing
@@ -1084,9 +1091,131 @@ async fn warm_events_handler(
             filmstrip_frames: e.filmstrip_frames,
             continues: e.continues,
             recovered: e.recovered,
+        }
+    }
+}
+
+/// Object runs a page asks for when it names no limit: a strip's worth and then some.
+const DEFAULT_OBJECT_EVENTS_PER_PAGE: usize = 100;
+
+#[derive(Deserialize)]
+struct ObjectEventsQuery {
+    /// Key of the oldest run the previous page served, together with its camera in
+    /// `before_camera`: the next page is the runs older than it.
+    before: Option<String>,
+    before_camera: Option<String>,
+    /// Key and camera of a run to read the newer side of instead — what lies next to one run
+    /// played deep in the list, without walking down to it from the newest.
+    after: Option<String>,
+    after_camera: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ObjectEventResponse {
+    camera: String,
+    #[serde(flatten)]
+    event: WarmEventResponse,
+}
+
+/// A position in the list of every camera's runs: one run's key and camera.
+fn object_events_cursor<'a>(
+    key: &Option<String>,
+    camera: &'a Option<String>,
+) -> Result<Option<(EventRef, &'a str)>, &'static str> {
+    match (key, camera) {
+        (None, None) => Ok(None),
+        (Some(key), Some(camera)) => EventRef::parse(key)
+            .map(|event| Some((event, camera.as_str())))
+            .ok_or("invalid cursor"),
+        _ => Err("a cursor's key and camera go together"),
+    }
+}
+
+/// Every camera's object runs — the front page's detection strip, the Detections screen, and
+/// what playback steps to from them. Each run is listed once, at its first object chunk, with
+/// the classes and recovery of the whole run ([`ObjectRun`]). The list is ordered by
+/// `(event key, camera)`, so runs that share a key across cameras each hold a place of their
+/// own. Without `after`, a page holds the newest runs below `before`, newest first; with it, the
+/// oldest runs above `after`, oldest first — nearest the cursor first either way.
+async fn object_events_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ObjectEventsQuery>,
+) -> Response {
+    let backend = match &state.storage {
+        Some(b) => b,
+        None => return (StatusCode::NOT_FOUND, "warm storage not enabled").into_response(),
+    };
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_OBJECT_EVENTS_PER_PAGE)
+        .clamp(1, MAX_EVENTS_PER_PAGE);
+    let (before, after) = match (
+        object_events_cursor(&query.before, &query.before_camera),
+        object_events_cursor(&query.after, &query.after_camera),
+    ) {
+        (Ok(Some(_)), Ok(Some(_))) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "before and after exclude each other",
+            )
+                .into_response()
+        }
+        (Ok(before), Ok(after)) => (before, after),
+        (Err(reason), _) | (_, Err(reason)) => {
+            return (StatusCode::BAD_REQUEST, reason).into_response()
+        }
+    };
+
+    // Per camera, the side of the position that comes next in the whole list's order: a camera
+    // ordered after the cursor's still owes the run with the cursor's very key.
+    let page_for = |camera_id: &str| match (before, after) {
+        (Some((event, cursor_camera)), _) if camera_id < cursor_camera => {
+            RunPage::Older(Some(EventCursor::Through(event)))
+        }
+        (Some((event, _)), _) => RunPage::Older(Some(EventCursor::Event(event))),
+        (_, Some((event, cursor_camera))) if camera_id > cursor_camera => {
+            RunPage::Newer(EventCursor::Event(event))
+        }
+        (_, Some((event, _))) => RunPage::Newer(EventCursor::Through(event)),
+        (None, None) => RunPage::Older(None),
+    };
+    let mut runs: Vec<(&str, ObjectRun)> = Vec::new();
+    for camera_id in state.camera_order.iter() {
+        runs.extend(
+            backend
+                .object_runs(camera_id, page_for(camera_id), limit)
+                .into_iter()
+                .map(|run| (camera_id.as_str(), run)),
+        );
+    }
+    fn order<'a>((camera_id, run): &(&'a str, ObjectRun)) -> (u64, u32, &'static str, &'a str) {
+        (
+            run.event.start_pts_ns,
+            run.event.duration_ms,
+            run.event.event_type.as_str(),
+            camera_id,
+        )
+    }
+    if after.is_some() {
+        runs.sort_by(|a, b| order(a).cmp(&order(b)));
+    } else {
+        runs.sort_by(|a, b| order(b).cmp(&order(a)));
+    }
+    runs.truncate(limit);
+
+    let response: Vec<ObjectEventResponse> = runs
+        .into_iter()
+        .map(|(camera_id, run)| {
+            let mut event = WarmEventResponse::from(&run.event);
+            event.object_classes = run.object_classes;
+            event.recovered = run.recovered;
+            ObjectEventResponse {
+                camera: camera_id.to_string(),
+                event,
+            }
         })
         .collect();
-
     axum::Json(response).into_response()
 }
 
@@ -2682,6 +2811,112 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{addr}"), dir)
+    }
+
+    async fn serve_with_cameras(
+        entries: Vec<(&'static str, WarmEventEntry)>,
+    ) -> (String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let buffers = ids
+            .iter()
+            .map(|id| (id.clone(), HotBuffer::new(id.clone(), 60)))
+            .collect();
+        let storage = Arc::new(crate::storage::LocalDiskBackend::new(
+            dir.path().to_path_buf(),
+            &ids,
+        ));
+        for (camera_id, entry) in entries {
+            storage.index_for_tests().insert(camera_id, entry);
+        }
+        let state = AppState::new(
+            buffers,
+            HashMap::new(),
+            MotionStore::new(&ids),
+            DetectionStore::new(&ids),
+            DetectionDebugStore::new(&ids),
+            Some(storage),
+            None,
+        );
+        let app = build_router(state, &ApiAuth::Open);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), dir)
+    }
+
+    /// Four object runs over three cameras, two sharing a key, plus a movement event.
+    async fn serve_tied_object_runs() -> (String, tempfile::TempDir) {
+        let object = |start_s: u64| WarmEventEntry {
+            event_type: crate::storage::EventType::Object,
+            ..indexed_entry(start_s * 1_000_000_000, 1000)
+        };
+        serve_with_cameras(vec![
+            ("a", object(1)),
+            // The same key on another camera: a cursor on one must not skip the other.
+            ("b", object(1)),
+            ("c", object(2)),
+            ("a", object(3)),
+            ("b", indexed_entry(4_000_000_000, 1000)),
+        ])
+        .await
+    }
+
+    /// Walk the list one run at a time from `cursor` towards `side` ("before" or "after").
+    async fn walk_object_events(
+        base: &str,
+        side: &str,
+        cursor: Option<(String, String)>,
+    ) -> Vec<(String, String)> {
+        let mut seen = Vec::new();
+        let mut cursor = cursor;
+        loop {
+            let url = match &cursor {
+                None => format!("{base}/api/object-events?limit=1"),
+                Some((camera, key)) => {
+                    format!("{base}/api/object-events?limit=1&{side}={key}&{side}_camera={camera}")
+                }
+            };
+            let page = list_events(url).await;
+            let Some(event) = page.first() else { break };
+            assert_eq!(page.len(), 1);
+            let at = (
+                event["camera"].as_str().unwrap().to_string(),
+                listed_key(event),
+            );
+            seen.push(at.clone());
+            cursor = Some(at);
+        }
+        seen
+    }
+
+    fn run_at(camera: &str, start_s: u64) -> (String, String) {
+        (
+            camera.to_string(),
+            format!("{}_1000_object", start_s * 1_000_000_000),
+        )
+    }
+
+    #[tokio::test]
+    async fn object_events_walk_every_camera_newest_first_once_each() {
+        let (base, _dir) = serve_tied_object_runs().await;
+        let seen = walk_object_events(&base, "before", None).await;
+        assert_eq!(
+            seen,
+            vec![
+                run_at("a", 3),
+                run_at("c", 2),
+                run_at("b", 1),
+                run_at("a", 1)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn object_events_walk_the_newer_side_of_a_run_oldest_first() {
+        let (base, _dir) = serve_tied_object_runs().await;
+        let seen = walk_object_events(&base, "after", Some(run_at("a", 1))).await;
+        assert_eq!(seen, vec![run_at("b", 1), run_at("c", 2), run_at("a", 3)]);
     }
 
     fn listed_starts(events: &[serde_json::Value]) -> Vec<u64> {
