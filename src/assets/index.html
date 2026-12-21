@@ -65,6 +65,12 @@
             <div class="hot-timeline">
                 <div class="tl-head">
                     <span id="tl-window-label" class="tl-window-label"></span>
+                    <!-- Motion is hidden by default so the timeline and Events
+                         panel lead with object detections; this brings it back. -->
+                    <button id="motion-filter-btn" class="motion-filter-btn" aria-pressed="false"
+                            title="Show motion on the timeline and in Events">
+                        <span class="motion-filter-dot"></span>Motion
+                    </button>
                     <span id="tl-offset" class="tl-offset"></span>
                     <button id="live-btn" class="live-badge-btn active" title="Jump to live">
                         <span class="live-dot"></span> LIVE
@@ -210,7 +216,10 @@
             </div>
             <!-- Recent stored events shown inline using the event-browser rows. -->
             <div id="history-panel" hidden>
-                <div class="history-title">Events</div>
+                <div class="history-head">
+                    <div class="history-title">Events</div>
+                    <button id="history-motion-hint" class="history-motion-hint" hidden></button>
+                </div>
                 <div id="history-days"></div>
             </div>
         </div>

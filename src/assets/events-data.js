@@ -212,8 +212,11 @@ function fetchWarmEvents(cameraId, { depth = 'inline' } = {}) {
                 const partial = mapWarmEvents(raw);
                 const partialChains = buildEventChains(partial);
                 // A ninth collapsed card proves the eighth card's chain ended;
-                // a short page or four-page cap also bounds the walk.
-                if (collapseEventChains(partial, partialChains).length >= INLINE_EVENT_CARD_TARGET) {
+                // a short page or four-page cap also bounds the walk. Only cards
+                // the live panel shows count, so hidden motion cannot crowd out
+                // older object events.
+                const cards = collapseEventChains(partial, partialChains).filter(liveHistoryShows);
+                if (cards.length >= INLINE_EVENT_CARD_TARGET) {
                     mayHaveMore = true;
                     break;
                 }

@@ -30,6 +30,16 @@ const tunerLegend = document.getElementById('tuner-legend');
 const tunerLegendCeiling = document.getElementById('tuner-legend-ceiling');
 const tunerLegendGlobalEvents = document.getElementById('tuner-legend-global-events');
 const liveBtn = document.getElementById('live-btn');
+const motionFilterBtn = document.getElementById('motion-filter-btn');
+const historyMotionHint = document.getElementById('history-motion-hint');
+
+// Whether the live view shows motion (timeline bars, Movement cards) next to
+// object detections. Off by default; remembered per browser across cameras.
+const SHOW_MOTION_STORAGE_KEY = 'camon.liveShowMotion';
+let showLiveMotion = false;
+try {
+    showLiveMotion = localStorage.getItem(SHOW_MOTION_STORAGE_KEY) === '1';
+} catch (_) { /* storage blocked: keep the default */ }
 
 // Timeline timestamps are wall-clock anchored because hot-buffer offsets slide on eviction.
 let currentDetections = []; // {id, t, object_class, confidence}
@@ -105,6 +115,10 @@ function wireLiveView() {
         detailVideo.muted = !detailVideo.muted;
         updateMuteIcon(muteToggleBtn, detailVideo);
     });
+
+    syncMotionFilterButton();
+    motionFilterBtn.addEventListener('click', () => setShowLiveMotion(!showLiveMotion));
+    historyMotionHint.addEventListener('click', () => setShowLiveMotion(!showLiveMotion));
 
     maskToggleBtn.addEventListener('click', () => {
         stabilityOverlayEnabled = !stabilityOverlayEnabled;
@@ -345,6 +359,7 @@ function cleanupLiveView() {
     tlTicks.innerHTML = '';
     lastTickKey = null;
     historyPanel.hidden = true;
+    historyMotionHint.hidden = true;
     disposeEventCards(historyDays);
     historyDays.innerHTML = '';
 }
@@ -561,7 +576,7 @@ function drawTimelineBars(r, nowS) {
 
     const tickH = 13;
     const y = (h - tickH) / 2;
-    if (motionSegs.length > 0) {
+    if (showLiveMotion && motionSegs.length > 0) {
         // Motion scores have no fixed scale; normalize within the visible window.
         let maxScore = 0;
         motionSegs.forEach(s => { maxScore = Math.max(maxScore, s.intensity); });
@@ -1086,19 +1101,64 @@ function formatAgo(secs) {
     return `${Math.round(secs / 3600)}h ago`;
 }
 
+function syncMotionFilterButton() {
+    motionFilterBtn.setAttribute('aria-pressed', String(showLiveMotion));
+}
+
+// Whether a collapsed event run belongs in the live view's Events panel. Only
+// pure-motion runs hide: a run with any detection is an object event, and
+// continuous recording is not motion.
+function liveHistoryShows(run) {
+    return showLiveMotion || run.eventType !== 'movement';
+}
+
+function setShowLiveMotion(show) {
+    showLiveMotion = show;
+    try {
+        localStorage.setItem(SHOW_MOTION_STORAGE_KEY, show ? '1' : '0');
+    } catch (_) { /* storage blocked: the choice lasts until reload */ }
+    syncMotionFilterButton();
+    lastTimelineDraw = 0;
+    if (liveView.hidden || !currentDetailCameraId) return;
+    renderHistoryPanel();
+    // The inline fetch stops paging at a card count that depends on this
+    // choice, so fetch again for the cards that are now shown.
+    if (warmEventPoller && warmEventPoller.depth === 'inline') {
+        warmEventPoller.stop();
+        warmEventPoller = null;
+        fetchWarmEvents(currentDetailCameraId, { depth: 'inline' });
+    }
+}
+
 function renderHistoryPanel() {
     disposeEventCards(historyDays);
     if (warmEvents.length === 0) {
         historyPanel.hidden = true;
+        historyMotionHint.hidden = true;
         historyDays.innerHTML = '';
         return;
     }
     historyPanel.hidden = false;
 
     const collapsed = collapseEventChains(warmEvents);
-    const sorted = [...collapsed]
+    const visible = collapsed.filter(liveHistoryShows);
+    const sorted = [...visible]
         .sort((a, b) => b.event.start_ms - a.event.start_ms)
         .slice(0, 8);
+
+    // Count the motion the shown cards span, not everything fetched: the fetch
+    // can reach far past the oldest card shown.
+    const oldestShownMs = sorted.length > 0 ? sorted[sorted.length - 1].event.start_ms : -Infinity;
+    const motionCount = collapsed.filter(run =>
+        run.eventType === 'movement' && run.event.start_ms >= oldestShownMs).length;
+    if (showLiveMotion) {
+        historyMotionHint.textContent = 'Hide motion';
+        historyMotionHint.hidden = motionCount === 0;
+    } else {
+        historyMotionHint.innerHTML = '<span class="filter-dot movement"></span>' +
+            `${motionCount} motion event${motionCount === 1 ? '' : 's'} hidden · <b>Show</b>`;
+        historyMotionHint.hidden = motionCount === 0;
+    }
     const groups = new Map();
     sorted.forEach(run => {
         const label = formatDateLabel(new Date(run.event.start_ms));
@@ -1121,6 +1181,13 @@ function renderHistoryPanel() {
 
         historyDays.appendChild(groupEl);
     });
+
+    if (visible.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'history-empty';
+        empty.textContent = 'No objects detected recently';
+        historyDays.appendChild(empty);
+    }
 
     // Continuous recording can collapse hundreds of chunks into a handful of
     // cards, so the raw count must also keep the browser entry point alive.
