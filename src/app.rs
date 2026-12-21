@@ -335,6 +335,19 @@ fn log_object_detection_config(config: &Config) -> bool {
                  threshold is set"
             );
         }
+        DetectionBackend::Imgid => {
+            tracing::info!(
+                url = %od.imgid.url,
+                model = %od.imgid.model.as_deref().unwrap_or("first default model"),
+                "object detection configured (imgid)"
+            );
+        }
+    }
+    if od.imgid.compare {
+        tracing::info!(
+            url = %od.imgid.url,
+            "imgid comparison configured: frames sent to the detector are also sent to imgid"
+        );
     }
     true
 }
@@ -472,6 +485,7 @@ fn create_detector(config: &Config) -> Option<Detector> {
             od.classes.clone(),
         )
         .map(Detector::Tpue),
+        DetectionBackend::Imgid => imgid_client(config).map(Detector::Imgid),
     };
     match detector {
         Ok(detector) => Some(detector),
@@ -484,6 +498,32 @@ fn create_detector(config: &Config) -> Option<Detector> {
             None
         }
     }
+}
+
+fn imgid_client(
+    config: &Config,
+) -> Result<analytics::ImgidClient, Box<dyn std::error::Error + Send + Sync>> {
+    let od = &config.analytics.object_detection;
+    analytics::ImgidClient::new(
+        &od.imgid.url,
+        od.imgid.model.as_deref(),
+        od.imgid.timeout_secs,
+        od.imgid.threshold,
+        od.imgid.max_detections,
+        od.classes.clone(),
+    )
+}
+
+/// The imgid client the detection worker also sends its frames to, when comparison is on.
+fn create_comparison(config: &Config) -> Option<analytics::ImgidClient> {
+    if !config.analytics.object_detection.imgid.compare {
+        return None;
+    }
+    imgid_client(config)
+        .inspect_err(
+            |e| tracing::error!(error = %e, "failed to create imgid client, comparison disabled"),
+        )
+        .ok()
 }
 
 /// Small bounded queue between each analyzer and its warm writer. Events are
@@ -1175,6 +1215,10 @@ where
                 camera_handles.event_sender_map.clone(),
                 mqtt_tx.clone(),
             );
+            let worker = match create_comparison(&config) {
+                Some(imgid) => worker.with_comparison(imgid),
+                None => worker,
+            };
             Some(supervisor.critical("detection-worker", worker.run(rx)))
         }
         _ => None,

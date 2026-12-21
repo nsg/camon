@@ -62,6 +62,8 @@ The Motion Store keeps track of motion events. If there are several segments in 
 
 With `backend = "tpue"`, the crops go to a [tpue](https://github.com/nsg/tpue) Coral Edge TPU service as raw JPEG bodies instead, and the configured class list is passed as the request allowlist. tpue answers in tens of milliseconds rather than tens of seconds and applies its own per-class confidence thresholds, tuned for its quantized models, so camon's `confidence_threshold` is not applied to its results; the same validation of classes and boxes is.
 
+With `backend = "imgid"`, the crops go to an imgid service, which runs ONNX detectors on the CPU. The request names the configured `model`, carries the class list as its allowlist and the camera name as its `source`, and that model's result is the verdict. imgid's score floors apply unless `threshold` is set; `confidence_threshold` does not. imgid can also sit beside another backend: with `compare = true` under `[analytics.object_detection.imgid]`, every frame the backend is shown is also sent to imgid, tagged with its camera, so imgid's comparison page can score its models against the same frames. These requests go out from their own small queue, alongside the backend's requests. A full queue skips frames, and an outage is warned about once. imgid's answers are only logged at debug level and never become verdicts.
+
 With the Ollama backend the model is asked for structured output: the request carries a JSON schema (via Ollama's `format` field) with the configured class list as an enum, so the response is machine-parseable JSON with per-detection class, confidence, and a normalized bounding box. Responses are validated — out-of-range confidences, garbage boxes, and unknown classes are dropped. Every valid detection is recorded — there is no learned suppression that could silently drop a real detection. To stop a persistently busy area (a tree, a road) from generating events, paint it into the per-camera movement mask; to stop a stationary object (a parked car) from being classified without suppressing motion there, paint it into the per-camera detection mask, which blacks those cells out of every frame sent to the vision model.
 
 We are still running in RAM, our 10 minute video buffer and some metadata stored in the motion and detection stores. At this stage we should have enough information to only save events that we care about on disk!
@@ -266,13 +268,14 @@ var_threshold = 16
 # Minimum object size in foreground pixels. Range 50-2000 (default: 200).
 min_contour_area = 200
 
-# Object detection via Ollama or a tpue Edge TPU service (requires analytics enabled).
+# Object detection via Ollama, a tpue Edge TPU service or an imgid CPU service
+# (requires analytics enabled).
 # One global worker serves all cameras, strictly serially (max one in-flight
 # request); events never wait for the detector.
 [analytics.object_detection]
 # Enable object detection on motion segments (default: false)
 enabled = true
-# Backend to use: "ollama" (default) or "tpue".
+# Backend to use: "ollama" (default), "tpue" or "imgid".
 # backend = "ollama"
 # Minimum confidence threshold for the Ollama backend only (default: 0.5).
 # Between 0.0 and 1.0; outside that it is clamped with a warning. TOML's nan is
@@ -330,6 +333,23 @@ timeout_secs = 90
 # threshold = 0.2 # Only set deliberately: quantized models' per-class
 #                 # thresholds are tuned server-side.
 # max_detections = 15
+
+# imgid: a CPU service that runs several detectors on each frame and keeps the
+# frames for its own comparison web UI.
+# [analytics.object_detection.imgid]
+# url = "http://localhost:8710"
+# With backend = "imgid": the model whose result is the verdict. Only that
+# model runs. Omit it to run imgid's default models and use the first result.
+# model = "rfdetr-small"
+# timeout_secs = 30
+# threshold = 0.5 # Omit to use imgid's configured score floors.
+# max_detections = 15
+# With another backend: also send imgid every frame that backend is shown,
+# tagged with the camera name, so imgid's models can be compared with it.
+# imgid runs its default models on them, and its answers change nothing in
+# camon. A separate queue sends them, so a slow or absent imgid only means
+# skipped comparisons, never a delayed verdict. Ignored when imgid is the backend.
+# compare = true
 
 [storage]
 # Enable warm storage — write video to disk (default: true).

@@ -15,6 +15,7 @@ use crate::storage::{
 };
 
 use super::detector::{Detection, Detector};
+use super::imgid::ImgidClient;
 use super::pipeline::JPEG_QUALITY;
 #[cfg(test)]
 use super::{OllamaClient, TpueClient};
@@ -24,6 +25,12 @@ pub const DETECT_QUEUE_PER_CAMERA_CAP: usize = 32;
 
 /// At most this many frames of a run are sent to the model.
 const MAX_FRAMES_PER_RUN: usize = 4;
+
+/// Frames waiting for imgid's comparison pass before new ones are skipped: four runs' worth.
+const COMPARE_QUEUE_CAP: usize = 4 * MAX_FRAMES_PER_RUN;
+
+/// A frame on its way to imgid for comparison, tagged with its camera.
+type CompareFrame = (String, Arc<Vec<u8>>);
 
 /// One crop job: everything the worker needs to classify a motion run and
 /// attribute the verdict back to segments and events.
@@ -70,6 +77,10 @@ pub struct DetectionWorker {
     event_senders: HashMap<String, mpsc::Sender<WriterMessage>>,
     /// Verdicts for the Home Assistant MQTT bridge. `None` when MQTT is off.
     mqtt_tx: Option<mpsc::Sender<MqttEvent>>,
+    /// imgid, shown every frame the detector is shown so its models can be compared with it.
+    compare: Option<ImgidClient>,
+    /// Feeds the comparison pass once [`run`](Self::run) has started it.
+    compare_tx: Option<mpsc::Sender<CompareFrame>>,
 }
 
 impl DetectionWorker {
@@ -88,21 +99,60 @@ impl DetectionWorker {
             event_registry,
             event_senders,
             mqtt_tx,
+            compare: None,
+            compare_tx: None,
         }
+    }
+
+    /// Also send every frame the detector is shown to imgid, off the detection path: its
+    /// answers decide nothing here, and a slow or absent imgid costs only skipped comparisons.
+    pub fn with_comparison(mut self, imgid: ImgidClient) -> Self {
+        self.compare = Some(imgid);
+        self
     }
 
     /// Worker main loop. Exits when every job sender (the analyzers) is gone and the queue is
     /// drained; at shutdown the task is aborted instead — pending jobs and even an in-flight
     /// request are droppable by design.
-    pub async fn run(self, queue: Arc<DetectQueue>) {
+    pub async fn run(mut self, queue: Arc<DetectQueue>) {
         // Surface a typo'd model name in seconds rather than as a string of
         // silent detection failures.
         self.client.check_ready().await;
         tracing::info!(backend = self.client.backend(), model = %self.client.model(), "detection worker started (serial, one in-flight request)");
-        while let Some(job) = queue.recv().await {
-            self.process_job(job).await;
+        let comparison = self.compare.take().map(|imgid| {
+            let (tx, rx) = mpsc::channel(COMPARE_QUEUE_CAP);
+            self.compare_tx = Some(tx);
+            run_comparison(imgid, rx)
+        });
+        let detection = async {
+            while let Some(job) = queue.recv().await {
+                self.process_job(job).await;
+            }
+        };
+        match comparison {
+            // The comparison pass ends only when its sender, held by `self`, is dropped, so the
+            // detection loop is what ends the worker.
+            Some(comparison) => {
+                tokio::select! {
+                    () = detection => {}
+                    () = comparison => {}
+                }
+            }
+            None => detection.await,
         }
         tracing::info!("detection worker stopped");
+    }
+
+    fn submit_for_comparison(&self, camera_id: &str, jpeg: &Arc<Vec<u8>>) {
+        let Some(tx) = &self.compare_tx else {
+            return;
+        };
+        if tx
+            .try_send((camera_id.to_string(), Arc::clone(jpeg)))
+            .is_err()
+        {
+            tracing::debug!(camera = %camera_id, "imgid comparison queue full, frame skipped");
+        }
     }
 
     /// Settle the registry expectation exactly once after classification, including every
@@ -126,7 +176,8 @@ impl DetectionWorker {
 
         // Strictly sequential: each frame waits for the previous response.
         for jpeg in job.model_jpegs.iter().take(MAX_FRAMES_PER_RUN) {
-            match self.client.detect_jpeg(jpeg).await {
+            self.submit_for_comparison(&job.camera_id, jpeg);
+            match self.client.detect_jpeg(jpeg, &job.camera_id).await {
                 Ok(result) => {
                     per_frame.push(result.detections);
                     raw_responses.push(result.raw_response);
@@ -327,6 +378,37 @@ impl DetectionWorker {
             job.run_crop,
             full_frame_rects(per_frame, &job.frame_crops),
         );
+    }
+}
+
+/// Send imgid each queued frame in turn. Failures are warned about once per outage, since a
+/// down imgid would otherwise warn for every frame of every run.
+async fn run_comparison(imgid: ImgidClient, mut rx: mpsc::Receiver<CompareFrame>) {
+    imgid.check_ready().await;
+    tracing::info!("imgid comparison started");
+    let mut failing = false;
+    while let Some((camera_id, jpeg)) = rx.recv().await {
+        match imgid.submit_for_comparison(&jpeg, &camera_id).await {
+            Ok(results) => {
+                if failing {
+                    tracing::info!("imgid comparison recovered");
+                    failing = false;
+                }
+                for result in results {
+                    tracing::debug!(camera = %camera_id, model = %result.model,
+                        detections = result.detections, total_ms = result.total_ms,
+                        error = result.error.as_deref(), "imgid comparison result");
+                }
+            }
+            Err(e) if failing => {
+                tracing::debug!(camera = %camera_id, error = %e, "imgid comparison failed");
+            }
+            Err(e) => {
+                tracing::warn!(camera = %camera_id, error = %e,
+                    "imgid comparison failed; frames are skipped until it answers again");
+                failing = true;
+            }
+        }
     }
 }
 
@@ -870,6 +952,90 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].backend, "tpue");
         assert_eq!(entries[0].model, "yolov9s-512");
+    }
+
+    #[tokio::test]
+    async fn comparison_sends_imgid_the_frames_the_detector_sees_and_decides_nothing() {
+        use axum::extract::{Query, State};
+
+        type Seen = Arc<Mutex<Vec<(Option<String>, Vec<u8>)>>>;
+        #[derive(Clone)]
+        struct Shared {
+            seen: Seen,
+            compared: Arc<Notify>,
+        }
+
+        async fn imgid(
+            State(shared): State<Shared>,
+            Query(query): Query<HashMap<String, String>>,
+            body: axum::body::Bytes,
+        ) -> axum::Json<serde_json::Value> {
+            shared
+                .seen
+                .lock()
+                .unwrap()
+                .push((query.get("source").cloned(), body.to_vec()));
+            shared.compared.notify_one();
+            axum::Json(serde_json::json!({"results": [{
+                "model":"rfdetr-nano", "kind":"onnx", "error":null,
+                "detections":[{"class":"car", "confidence":0.9, "x":0.1, "y":0.1, "w":0.2, "h":0.2}]
+            }]}))
+        }
+        // The detector answers only once imgid has the frame, so the comparison cannot be cut
+        // short by the worker finishing first.
+        async fn tpue(State(shared): State<Shared>) -> axum::Json<serde_json::Value> {
+            shared.compared.notified().await;
+            axum::Json(serde_json::json!({
+                "detections": [{"class":"person", "confidence":0.9, "x":0.1, "y":0.1, "w":0.2, "h":0.2}],
+                "model":"yolov9s-512"
+            }))
+        }
+        async fn serve(app: axum::Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            format!("http://{address}")
+        }
+
+        let shared = Shared {
+            seen: Seen::default(),
+            compared: Arc::new(Notify::new()),
+        };
+        let tpue_url = serve(
+            axum::Router::new()
+                .route("/v1/detect", axum::routing::post(tpue))
+                .with_state(shared.clone()),
+        )
+        .await;
+        let imgid_url = serve(
+            axum::Router::new()
+                .route("/v1/detect", axum::routing::post(imgid))
+                .with_state(shared.clone()),
+        )
+        .await;
+        let classes = vec!["person".to_string(), "car".to_string()];
+        let store = DetectionStore::new(&["cam".to_string()]);
+        let detector =
+            Detector::Tpue(TpueClient::new(&tpue_url, None, 5, None, 15, classes.clone()).unwrap());
+        let worker =
+            DetectionWorker::new(detector, store.clone(), None, None, HashMap::new(), None)
+                .with_comparison(ImgidClient::new(&imgid_url, None, 5, None, 15, classes).unwrap());
+        let (tx, queue) = detect_queue(None);
+        let mut sent = job("cam", vec![7]);
+        sent.model_jpegs = vec![Arc::new(b"model frame".to_vec())];
+        tx.send(sent);
+        drop(tx);
+
+        worker.run(queue).await;
+
+        let seen = shared.seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            vec![(Some("cam".to_string()), b"model frame".to_vec())]
+        );
+        let entries = store.get_detection_info("cam", 7);
+        assert_eq!(entries.len(), 1, "imgid's car is not a verdict");
+        assert_eq!(entries[0].backend, "tpue");
     }
 
     fn worker_for(

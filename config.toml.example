@@ -158,7 +158,8 @@ min_contour_area = 200
 # Foreground pixels removed from a quiet cell per relaxation step (default: 100).
 # tuner_relax_step = 100
 
-# Object detection via Ollama or a tpue Edge TPU service (requires analytics enabled).
+# Object detection via Ollama, a tpue Edge TPU service or an imgid CPU service
+# (requires analytics enabled).
 # All cameras share ONE detection worker that sends at most one request to
 # the selected backend at a time (strictly serial). Motion detection and event
 # recording never wait for the detector: events are written the moment a
@@ -166,7 +167,7 @@ min_contour_area = 200
 [analytics.object_detection]
 # Enable object detection on motion segments (default: false)
 enabled = true
-# Backend to use: "ollama" (default) or "tpue".
+# Backend to use: "ollama" (default), "tpue" or "imgid".
 # backend = "ollama"
 # Minimum confidence threshold for the Ollama backend only (default: 0.5).
 # Between 0.0 (keep every detection the model reports) and 1.0 (keep only a
@@ -244,6 +245,23 @@ timeout_secs = 90
 # threshold = 0.2 # Only set deliberately: quantized models' per-class
 #                 # thresholds are tuned server-side.
 # max_detections = 15
+
+# imgid: a CPU service that runs several detectors on each frame and keeps the
+# frames for its own comparison web UI.
+# [analytics.object_detection.imgid]
+# url = "http://localhost:8710"
+# With backend = "imgid": the model whose result is the verdict. Only that
+# model runs. Omit it to run imgid's default models and use the first result.
+# model = "rfdetr-small"
+# timeout_secs = 30
+# threshold = 0.5 # Omit to use imgid's configured score floors.
+# max_detections = 15
+# With another backend: also send imgid every frame that backend is shown,
+# tagged with the camera name, so imgid's models can be compared with it.
+# imgid runs its default models on them, and its answers change nothing in
+# camon. A separate queue sends them, so a slow or absent imgid only means
+# skipped comparisons, never a delayed verdict. Ignored when imgid is the backend.
+# compare = true
 
 [storage]
 # Enable warm storage — write video to disk (default: true).

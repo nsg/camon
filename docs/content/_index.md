@@ -40,6 +40,8 @@ Filmstrip frames are stored as encoded and scaled down per request to the size t
 
 With `backend = "tpue"`, the crops go to the [tpue](https://github.com/nsg/tpue) service as raw JPEG bodies instead, and the configured class list is passed as the request allowlist.
 
+With `backend = "imgid"`, they go to an imgid CPU detection service, and the configured `model`'s result is the verdict. With `compare = true` under `[analytics.object_detection.imgid]` and another backend selected, imgid is also sent every frame that backend sees, tagged with the camera, for imgid's own model comparison. Its answers never become verdicts.
+
 ## API
 
 HTTP REST API for playback and search. Supports live and historical video playback by time offset, and event search by time range and camera. Setting `[http] token` puts every `/api` route behind a shared secret, sent as an `Authorization: Bearer` header — or, for GET and HEAD requests such as image and video URLs that cannot set headers, as a `?token=` query parameter. A request without it is answered `401` with `WWW-Authenticate: Bearer`; the UI shell and its assets stay outside the token layer so the prompt that asks for it can load. The `?token=` form is a real trade: URLs are logged by proxies and cached by browsers in a way headers are not, so a token that has been through it should be assumed exposed to anything on the path. The token is optional, but leaving it unset does not leave the API open: on any bind that is not loopback (`127.0.0.0/8` or `::1`), camon generates a token on first start, writes it to an `api-token` file beside `config.toml` (mode 0600), and requires it for every request that is not a GET or HEAD — the motion-settings `PUT` that can blank a camera's ignore mask and stop it recording. The UI needs no setup for it: the first refused save raises the same prompt, which stores what is typed and reloads the page, so that one change is made again and nothing after it asks. Reads stay open in that mode, deliberately, so an unattended self-update never returns with the live view locked behind a secret nobody has yet. That residual is wider than the LAN: after a DNS rebind the attacker's page and the API are the *same origin* to the browser — an origin is scheme, host and port, not the address the name resolved to — so such a page can read footage, though it cannot write, since the token lives in local storage under the origin the operator really browses and 192 bits of randomness is not guessed. Camon deliberately runs no `Host` allowlist: default-on it breaks both supported deployments (LAN hostnames, and ingress proxying with Home Assistant's own `Host`), default-off it protects nobody. Setting `[http] token` closes reading and rebinding together, and camon warns at every start until it is set. A loopback bind, or `[http] allow_open = true` for deployments where something in front authenticates (the Home Assistant add-on, where ingress does), asks for nothing at all.
@@ -86,7 +88,7 @@ Camon builds into a single self-contained binary with a plain stable Rust toolch
 
 **Runtime:** `ffmpeg`
 
-Object detection requires either a running [Ollama](https://ollama.com/) server with a vision model or a [tpue](https://github.com/nsg/tpue) Edge TPU service.
+Object detection requires a running [Ollama](https://ollama.com/) server with a vision model, a [tpue](https://github.com/nsg/tpue) Edge TPU service or an imgid CPU detection service.
 
 ## Data Storage
 

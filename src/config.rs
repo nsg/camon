@@ -140,6 +140,16 @@ pub enum ConfigError {
     )]
     InvalidTpueThreshold { value: f32 },
     #[error(
+        "[analytics.object_detection.imgid] threshold must be a finite number strictly between \
+         0 and 1, got {value}. Omit it to use imgid's configured score floors"
+    )]
+    InvalidImgidThreshold { value: f32 },
+    #[error(
+        "[analytics.object_detection.imgid] model must name one model, got {value:?}. Omit it to \
+         use the first of imgid's default models"
+    )]
+    InvalidImgidModel { value: String },
+    #[error(
         "[buffer] hot_duration_secs is 0, so every segment is evicted by the same push that \
          added it: the analyzer is handed nothing to look at, no event can be cut from a \
          buffer holding no footage, and nothing says why. Set the seconds of video to keep in \
@@ -461,12 +471,26 @@ fn default_tpue_max_detections() -> usize {
     15
 }
 
+fn default_imgid_url() -> String {
+    "http://localhost:8710".to_string()
+}
+
+/// imgid's own default deadline for one request with every model included.
+fn default_imgid_timeout_secs() -> u64 {
+    30
+}
+
+fn default_imgid_max_detections() -> usize {
+    15
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DetectionBackend {
     #[default]
     Ollama,
     Tpue,
+    Imgid,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -523,6 +547,36 @@ impl Default for TpueConfig {
             timeout_secs: default_tpue_timeout_secs(),
             threshold: None,
             max_detections: default_tpue_max_detections(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImgidConfig {
+    #[serde(default = "default_imgid_url")]
+    pub url: String,
+    /// The model whose result is the verdict when imgid is the backend.
+    pub model: Option<String>,
+    #[serde(default = "default_imgid_timeout_secs")]
+    pub timeout_secs: u64,
+    pub threshold: Option<f32>,
+    #[serde(default = "default_imgid_max_detections")]
+    pub max_detections: usize,
+    /// Also send imgid every frame another backend is shown, for its comparison UI.
+    #[serde(default)]
+    pub compare: bool,
+}
+
+impl Default for ImgidConfig {
+    fn default() -> Self {
+        Self {
+            url: default_imgid_url(),
+            model: None,
+            timeout_secs: default_imgid_timeout_secs(),
+            threshold: None,
+            max_detections: default_imgid_max_detections(),
+            compare: false,
         }
     }
 }
@@ -600,6 +654,8 @@ pub struct ObjectDetectionConfig {
     pub ollama: OllamaConfig,
     #[serde(default)]
     pub tpue: TpueConfig,
+    #[serde(default)]
+    pub imgid: ImgidConfig,
 }
 
 impl Default for ObjectDetectionConfig {
@@ -612,6 +668,7 @@ impl Default for ObjectDetectionConfig {
             framing: DetectionFramingConfig::default(),
             ollama: OllamaConfig::default(),
             tpue: TpueConfig::default(),
+            imgid: ImgidConfig::default(),
         }
     }
 }
@@ -1064,6 +1121,10 @@ impl Config {
         }
         let mut seen = HashSet::new();
         classes.retain(|class| seen.insert(class.clone()));
+
+        if let Some(model) = &mut self.analytics.object_detection.imgid.model {
+            *model = model.trim().to_string();
+        }
     }
 
     /// Post-parse checks that TOML deserialization can't express. Failing here
@@ -1391,6 +1452,18 @@ impl Config {
                 return Err(ConfigError::InvalidTpueThreshold { value: threshold });
             }
         }
+        if let Some(threshold) = self.analytics.object_detection.imgid.threshold {
+            if !threshold.is_finite() || threshold <= 0.0 || threshold >= 1.0 {
+                return Err(ConfigError::InvalidImgidThreshold { value: threshold });
+            }
+        }
+        if let Some(model) = &self.analytics.object_detection.imgid.model {
+            if model.is_empty() || model.contains(',') {
+                return Err(ConfigError::InvalidImgidModel {
+                    value: model.clone(),
+                });
+            }
+        }
 
         Ok(())
     }
@@ -1504,6 +1577,33 @@ impl Config {
                 using = *max_detections,
                 "[analytics.object_detection.tpue] max_detections is 0, which cannot return \
                  a detection; using {max_detections}"
+            );
+        }
+
+        let imgid = &mut self.analytics.object_detection.imgid;
+        if imgid.timeout_secs == 0 {
+            imgid.timeout_secs = default_imgid_timeout_secs();
+            tracing::warn!(
+                using = imgid.timeout_secs,
+                "[analytics.object_detection.imgid] timeout_secs is 0, which is not \"no \
+                 timeout\" here but a deadline every request misses; using {}s",
+                imgid.timeout_secs
+            );
+        }
+        if imgid.max_detections == 0 {
+            imgid.max_detections = default_imgid_max_detections();
+            tracing::warn!(
+                using = imgid.max_detections,
+                "[analytics.object_detection.imgid] max_detections is 0, which cannot return \
+                 a detection; using {}",
+                imgid.max_detections
+            );
+        }
+        if imgid.compare && self.analytics.object_detection.backend == DetectionBackend::Imgid {
+            imgid.compare = false;
+            tracing::warn!(
+                "[analytics.object_detection.imgid] compare is on while imgid is the backend, \
+                 which already sends it every frame; ignoring compare"
             );
         }
     }
@@ -2876,6 +2976,79 @@ url = "rtsp://10.0.0.5:554/stream1"
         let error = load_cameras(&toml).unwrap_err();
         assert!(
             matches!(error, ConfigError::InvalidTpueThreshold { .. }),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn imgid_backend_and_section_parse() {
+        let toml = format!(
+            "[analytics.object_detection]\nbackend = \"imgid\"\n\
+             [analytics.object_detection.imgid]\nurl = \"http://cpu:8710/\"\n\
+             model = \"rfdetr-small\"\ntimeout_secs = 12\nthreshold = 0.4\n\
+             max_detections = 5\n{}",
+            one_camera("yard")
+        );
+        let od = load_cameras(&toml).unwrap().analytics.object_detection;
+        assert_eq!(od.backend, DetectionBackend::Imgid);
+        assert_eq!(od.imgid.url, "http://cpu:8710/");
+        assert_eq!(od.imgid.model.as_deref(), Some("rfdetr-small"));
+        assert_eq!(od.imgid.timeout_secs, 12);
+        assert_eq!(od.imgid.threshold, Some(0.4));
+        assert_eq!(od.imgid.max_detections, 5);
+        assert!(!od.imgid.compare);
+    }
+
+    #[test]
+    fn imgid_compare_is_dropped_when_imgid_is_already_the_backend() {
+        let enabled = "[analytics]\nenabled = true\n[analytics.object_detection]\nenabled = true\n";
+        for (backend, kept) in [("tpue", true), ("imgid", false)] {
+            let toml = format!(
+                "{enabled}backend = \"{backend}\"\n\
+                 [analytics.object_detection.imgid]\ncompare = true\n{}",
+                one_camera("yard")
+            );
+            let config = load_cameras(&toml).unwrap();
+            assert_eq!(
+                config.analytics.object_detection.imgid.compare, kept,
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_imgid_model_is_trimmed_and_must_name_one_model() {
+        let with_model = |model: &str| {
+            format!(
+                "[analytics]\nenabled = true\n[analytics.object_detection]\nenabled = true\n\
+                 [analytics.object_detection.imgid]\nmodel = \"{model}\"\n{}",
+                one_camera("yard")
+            )
+        };
+        let od = load_cameras(&with_model(" rfdetr-small ")).unwrap();
+        assert_eq!(
+            od.analytics.object_detection.imgid.model.as_deref(),
+            Some("rfdetr-small")
+        );
+        for bad in ["  ", "rfdetr-small,yolo26s"] {
+            let error = load_cameras(&with_model(bad)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InvalidImgidModel { .. }),
+                "{bad:?}: got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_imgid_threshold_is_rejected() {
+        let toml = format!(
+            "[analytics]\nenabled = true\n[analytics.object_detection]\nenabled = true\n\
+             [analytics.object_detection.imgid]\nthreshold = 0\n{}",
+            one_camera("yard")
+        );
+        let error = load_cameras(&toml).unwrap_err();
+        assert!(
+            matches!(error, ConfigError::InvalidImgidThreshold { .. }),
             "got {error:?}"
         );
     }

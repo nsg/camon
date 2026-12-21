@@ -2,6 +2,7 @@ mod ccl;
 mod decoder;
 pub mod detect_worker;
 pub mod detector;
+pub mod imgid;
 mod mog2;
 mod morph;
 mod motion;
@@ -16,6 +17,7 @@ pub mod tuner;
 // the binary crate reaches MotionDetector via the pipeline instead.
 pub use detect_worker::{detect_queue, DetectQueueSender, DetectionWorker};
 pub use detector::Detector;
+pub use imgid::ImgidClient;
 #[allow(unused_imports)]
 pub use motion::{MotionBox, MotionDetector};
 pub use motion_settings::{MotionSettingsStore, SettingsUpdate, TunerMode, UpdateError};

@@ -1,6 +1,6 @@
 //! Shared object-detector types and backend dispatch.
 
-use super::{OllamaClient, TpueClient};
+use super::{ImgidClient, OllamaClient, TpueClient};
 
 /// One validated object detection in normalized image coordinates.
 #[derive(Debug, Clone)]
@@ -23,6 +23,7 @@ pub struct FrameDetectResult {
 pub enum Detector {
     Ollama(OllamaClient),
     Tpue(TpueClient),
+    Imgid(ImgidClient),
 }
 
 impl Detector {
@@ -31,6 +32,7 @@ impl Detector {
         match self {
             Self::Ollama(_) => "ollama",
             Self::Tpue(_) => "tpue",
+            Self::Imgid(_) => "imgid",
         }
     }
 
@@ -39,6 +41,7 @@ impl Detector {
         match self {
             Self::Ollama(client) => client.model(),
             Self::Tpue(client) => client.model(),
+            Self::Imgid(client) => client.model(),
         }
     }
 
@@ -47,6 +50,7 @@ impl Detector {
         match self {
             Self::Ollama(client) => client.allowed_classes(),
             Self::Tpue(client) => client.allowed_classes(),
+            Self::Imgid(client) => client.allowed_classes(),
         }
     }
 
@@ -56,17 +60,20 @@ impl Detector {
         match self {
             Self::Ollama(client) => client.check_models().await,
             Self::Tpue(client) => client.check_ready().await,
+            Self::Imgid(client) => client.check_ready().await,
         }
     }
 
-    /// Detect objects in one JPEG-encoded frame.
+    /// Detect objects in one JPEG-encoded frame from camera `source`.
     pub async fn detect_jpeg(
         &self,
         jpeg: &[u8],
+        source: &str,
     ) -> Result<FrameDetectResult, Box<dyn std::error::Error + Send + Sync>> {
         match self {
             Self::Ollama(client) => client.detect_jpeg(jpeg).await,
             Self::Tpue(client) => client.detect_jpeg(jpeg).await,
+            Self::Imgid(client) => client.detect_jpeg(jpeg, source).await,
         }
     }
 }
